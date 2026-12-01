@@ -1,3 +1,5 @@
+#include <cmath>
+#include <algorithm>
 #include "cmnd/ScopedMacro.h"
 #include "cmnd/BasicCommands.h"
 #include "gl/Global.h"
@@ -8,6 +10,7 @@
 namespace {
 static const float kFocusRadius = 5.0f;
 static const float kMinFocusRadius = 1.0f;
+static const float kPi = 3.14159265358979323846f;
 } // namespace
 
 using namespace core;
@@ -21,11 +24,16 @@ namespace ffd {
         mTargets(aTargets),
         mParam(),
         mState(State_Idle),
-        mFocusing(),
-        mFocusTarget(),
-        mFocusIndex(),
+        mFocusing(false),
+        mFocusTarget(nullptr),
+        mFocusIndex(-1),
         mFocusPos(),
-        mCommandRef() {}
+        mDragStartCursorPos(),
+        mDragStartFocusPos(),
+        mInitialPositions(),
+        mWorkingPositions(),
+        mVertexWeights(),
+        mCommandRef(nullptr) {}
 
     void DragMode::updateParam(const FFDParam& aParam) { mParam = aParam; }
 
@@ -44,16 +52,20 @@ namespace ffd {
             mFocusing = executeFocusTask(aCursor.worldPos());
 
             if (aCursor.emitsLeftPressedEvent()) {
-                if (mFocusing) {
+                if (mFocusing && mFocusTarget) {
                     mState = State_Drag;
+                    mDragStartCursorPos = aCursor.worldPos();
+                    mDragStartFocusPos = mFocusPos;
+                    beginSoftDrag();
                 } else {
                     mState = State_Miss;
                 }
             }
         } else if (mState == State_Drag) {
-            auto move = aCursor.worldVel();
-            if (mFocusTarget && !move.isNull()) {
-                executeDragTask(move);
+            if (mFocusTarget) {
+                const QVector2D totalDelta = aCursor.worldPos() - mDragStartCursorPos;
+                updateSoftDrag(totalDelta);
+                mFocusPos = mDragStartFocusPos + totalDelta;
                 modified = true;
             }
 
@@ -76,14 +88,17 @@ namespace ffd {
         mFocusTarget = nullptr;
         mFocusIndex = -1;
         mFocusPos = QVector2D();
+        mDragStartCursorPos = QVector2D();
+        mDragStartFocusPos = QVector2D();
+        mInitialPositions.clear();
+        mWorkingPositions.clear();
+        mVertexWeights.clear();
         mCommandRef = nullptr;
     }
 
     bool DragMode::executeFocusTask(const QVector2D& aPos) {
-        // setup input buffers
         gl::Global::makeCurrent();
 
-        // request gl task
         for (int i = 0; i < mTargets.size(); ++i) {
             auto task = mTargets[i]->task.data();
             ObjectNode* node = mTargets[i]->node;
@@ -95,24 +110,15 @@ namespace ffd {
             XC_PTR_ASSERT(key);
             XC_ASSERT(mesh->vertexCount() == key->data().count());
 
-            // set task type
             task->setType(Task::Type_Focuser);
-
-            // write vertex positions
             task->writeSrc(node->timeLine()->current(), key->data().positions(), *mesh, mParam);
-
-            // set brush
             task->setBrush(aPos, QVector2D());
-
-            // execute
             task->request();
         }
 
         bool found = false;
         for (int i = 0; i < mTargets.size(); ++i) {
             ffd::Task* task = mTargets[i]->task.data();
-
-            // wait end of task
             task->finish();
 
             if (!found) {
@@ -128,48 +134,69 @@ namespace ffd {
         return found;
     }
 
-    void DragMode::executeDragTask(const QVector2D& aMove) {
+    void DragMode::beginSoftDrag() {
         XC_PTR_ASSERT(mFocusTarget);
+        FFDKey* key = mFocusTarget->keyOwner.key;
+        XC_PTR_ASSERT(key);
 
-        // setup input buffers
-        gl::Global::makeCurrent();
+        const int count = key->data().count();
+        const gl::Vector3* srcPositions = key->data().positions();
 
-        // request gl task
-        {
-            auto task = mFocusTarget->task.data();
-            ObjectNode* node = mFocusTarget->node;
-            LayerMesh* mesh = mFocusTarget->keyOwner.getParentMesh(node);
-            ffd::KeyOwner& owner = mFocusTarget->keyOwner;
-            FFDKey* key = owner.key;
-            XC_PTR_ASSERT(node);
-            XC_PTR_ASSERT(mesh);
-            XC_PTR_ASSERT(key);
-            XC_ASSERT(mesh->vertexCount() == key->data().count());
+        mInitialPositions.resize(count);
+        mWorkingPositions.resize(count);
+        mVertexWeights.resize(count, 0.0f);
 
-            // set task type
-            task->setType(Task::Type_Dragger);
-            task->setDragIndex(mFocusIndex);
+        for (int i = 0; i < count; ++i) {
+            mInitialPositions[i] = srcPositions[i];
+            mWorkingPositions[i] = srcPositions[i];
+        }
 
-            // write vertex positions
-            task->writeSrc(node->timeLine()->current(), key->data().positions(), *mesh, mParam);
+        const float radius = mParam.radius;
+        const float exponent = std::max(0.25f, 2.0f - mParam.pressure * 1.5f);
+        const QVector2D center(
+            mInitialPositions[mFocusIndex].x,
+            mInitialPositions[mFocusIndex].y
+        );
 
-            // set brush
-            task->setBrush(mFocusPos, aMove);
+        for (int i = 0; i < count; ++i) {
+            if (i == mFocusIndex) {
+                mVertexWeights[i] = 1.0f;
+                continue;
+            }
+            if (radius <= 0.0f) {
+                mVertexWeights[i] = 0.0f;
+                continue;
+            }
 
-            // execute
-            task->request();
+            const QVector2D pos(mInitialPositions[i].x, mInitialPositions[i].y);
+            const float dist = (pos - center).length();
 
-            // wait end of task
-            task->finish();
-
-            assignDragging(task->dragMove());
-
-            mFocusPos += aMove;
+            if (dist < radius) {
+                const float normalized = dist / radius;
+                const float smooth = 0.5f * (1.0f + std::cos(kPi * normalized));
+                mVertexWeights[i] = std::pow(smooth, exponent);
+            } else {
+                mVertexWeights[i] = 0.0f;
+            }
         }
     }
 
-    void DragMode::assignDragging(const QVector2D& aMove) {
+    void DragMode::updateSoftDrag(const QVector2D& aTotalDelta) {
+        static const size_t kCopySize = 1024;
         XC_PTR_ASSERT(mFocusTarget);
+
+        const int count = static_cast<int>(mInitialPositions.size());
+        if (count == 0) return;
+
+        for (int i = 0; i < count; ++i) {
+            const float w = mVertexWeights[i];
+            mWorkingPositions[i] = gl::Vector3::make(
+                mInitialPositions[i].x + aTotalDelta.x() * w,
+                mInitialPositions[i].y + aTotalDelta.y() * w,
+                mInitialPositions[i].z
+            );
+        }
+
         cmnd::Stack& stack = mProject.commandStack();
         const int frame = mProject.animator().currentFrame().get();
 
@@ -178,32 +205,28 @@ namespace ffd {
         auto timeLine = node->timeLine();
         XC_PTR_ASSERT(timeLine);
         auto key = mFocusTarget->keyOwner.key;
-        auto dstPosPtr = key->data().positions() + mFocusIndex;
-        auto newPos = *dstPosPtr + gl::Vector3::make(aMove.x(), aMove.y(), 0.0f);
 
         if (!mCommandRef || !stack.isModifiable(mCommandRef)) {
-            cmnd::ScopedMacro macro(stack, CmndName::tr("Move FFD key vertex"));
+            cmnd::ScopedMacro macro(stack, CmndName::tr("Soft drag FFD vertices"));
 
-            // set notifier
             auto notifier = new TimeLineUtil::Notifier(mProject);
             macro.grabListener(notifier);
             notifier->event().setType(ownsKey ? TimeLineEvent::Type_PushKey : TimeLineEvent::Type_ChangeKeyValue);
             notifier->event().pushTarget(*node, TimeKeyType_FFD, frame);
 
-            // push owns key
             if (ownsKey) {
                 mFocusTarget->keyOwner.pushOwnsKey(stack, *timeLine, frame);
             }
 
-            // create command
-            mCommandRef = new cmnd::ModifiableAssign<gl::Vector3>(dstPosPtr, newPos);
-
+            mCommandRef = new ffd::MoveVertices();
+            mCommandRef->push(
+                new cmnd::AssignMemory(key->data().positions(), mWorkingPositions.data(), count, kCopySize)
+            );
             stack.push(mCommandRef);
         } else {
-            // modify value
-            mCommandRef->modifyValue(newPos);
+            auto assign = mCommandRef->assign(0);
+            assign->modifyValue(mWorkingPositions.data());
 
-            // notify
             TimeLineEvent event;
             event.setType(TimeLineEvent::Type_ChangeKeyValue);
             event.pushTarget(*node, TimeKeyType_FFD, frame);
@@ -213,10 +236,17 @@ namespace ffd {
 
     void DragMode::renderQt(const core::RenderInfo& aInfo, QPainter& aPainter) {
         if (mFocusing) {
+            const QVector2D center = aInfo.camera.toScreenPos(mFocusPos);
+
+            if (mParam.radius > 0.0f) {
+                const float screenRadius = aInfo.camera.toScreenLength(mParam.radius);
+                aPainter.setPen(QPen(QColor(100, 180, 255, 160), 1.2f, Qt::DashLine));
+                aPainter.setBrush(Qt::NoBrush);
+                aPainter.drawEllipse(center.toPointF(), screenRadius, screenRadius);
+            }
+
             aPainter.setPen(QPen(QColor(255, 255, 255, 255), 1.0f));
             aPainter.setBrush(QColor(64, 64, 255, 255));
-
-            const QVector2D center = aInfo.camera.toScreenPos(mFocusPos);
             aPainter.drawEllipse(center.toPointF(), kFocusRadius, kFocusRadius);
         }
     }
